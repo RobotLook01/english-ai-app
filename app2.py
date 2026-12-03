@@ -331,42 +331,43 @@ with tab1:
         "具体的なテーマを入力してください",
         "駅で外国人観光客に電車の乗り換えを案内する",
     )
+    st.caption(
+        "※個人情報（氏名・住所・電話番号など）や不適切な表現は入力しないでください。"
+    )
+
     speed = st.slider("読み上げ速度（%）", -30, 20, -10, step=5)
     rate_str = f"{speed:+d}%"
 
     if st.button("AIで教材を作成してDBに保存する", type="primary"):
-        if not topic.strip():
-            st.warning("テーマを入力してください。")
-        else:
-            with st.spinner(
-                f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
-            ):
-                try:
-                    #prompt = build_lesson_prompt(level, scene, topic)
-                    # ボタンが押された直後に第1段階チェック
-                    error_msg = validate_topic_input(topic)                    
-                    if error_msg:
-                      st.warning(error_msg)
-                    else:
-                      with st.spinner("教材を作成中です..."):
-                        prompt = build_lesson_prompt(level, scene, topic)
-                        result_text = generate_lesson_with_retry(prompt)
+        try:
+            # 第1段階：Python・Presidioによる事前チェック（空欄・文字数・電話番号・住所・NGワード・個人名）
+            error_msg = validate_topic_input(topic)
 
-                        # 第2段階：AIが不適切と判断して [BLOCKED] を返した場合
-                        if "[BLOCKED]" in result_text:
-                          st.warning(
-                            "教育教材として適切でないテーマと判断されたため、生成をブロックしました。別のテーマをお試しください。"
-                          )
-                        else:
-                          # 正常時の音声生成・DB保存処理へ進む...
-                          english_part, notes_part = parse_ai_response(
+            if error_msg:
+                st.warning(error_msg)
+            else:
+                # 事前チェックを通過した場合のみ、AI生成と音声合成を実行
+                with st.spinner(
+                    f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
+                ):
+                    prompt = build_lesson_prompt(level, scene, topic)
+                    result_text = generate_lesson_with_retry(prompt)
+
+                    # 第2段階：AIが不適切・個人情報ありと判断して [BLOCKED] を返した場合
+                    if "[BLOCKED]" in result_text:
+                        st.warning(
+                            "個人情報または教育教材として適切でないテーマと判断されたため、生成をブロックしました。別のテーマをお試しください。"
+                        )
+                    else:
+                        # 正常時の音声生成・DB保存処理
+                        english_part, notes_part = parse_ai_response(
                             result_text
-                          )
-                          lines = english_part.splitlines()
-                          audio_bytes = asyncio.run(
+                        )
+                        lines = english_part.splitlines()
+                        audio_bytes = asyncio.run(
                             generate_dialogue_audio_bytes(lines, rate_str)
-                          )
-                          saved_id = save_lesson(
+                        )
+                        saved_id = save_lesson(
                             level,
                             scene,
                             topic,
@@ -374,22 +375,24 @@ with tab1:
                             notes_part,
                             rate_str,
                             audio_bytes,
-                          )
-                          st.success(
+                        )
+                        st.success(
                             f"データベースに保存しました！（教材ID: {saved_id}）"
-                          )
-                          st.subheader("英会話スクリプト（音声再生）")
-                          st.write(english_part)
-                          st.audio(audio_bytes, format="audio/mp3")
+                        )
 
-                          if notes_part:
+                        st.subheader("英会話スクリプト（音声再生）")
+                        st.write(english_part)
+                        st.audio(audio_bytes, format="audio/mp3")
+
+                        if notes_part:
                             st.subheader(
                                 "長文読解・和訳・聞き返し＆発音ポイント"
                             )
                             st.write(notes_part)
 
-                except Exception as e:
-                    st.error(f"エラーが発生しました: {e}")
+        except Exception as e:
+            st.error(f"エラーが発生しました: {e}")
+
 
  # ==========================================
 # タブ2：動的SQL絞り込み検索＆お気に入りフレーズ帳
