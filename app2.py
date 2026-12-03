@@ -1,3 +1,4 @@
+import re
 import os
 import streamlit as st
 from dotenv import load_dotenv
@@ -22,6 +23,34 @@ if not DATABASE_URL:
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+
+
+# Python側の事前チェック関数
+def validate_topic_input(topic_text):
+    """入力されたテーマが安全かチェックする（問題があればエラーメッセージを返す）"""
+    clean_text = topic_text.strip()
+
+    # 1. 空欄・文字数チェック（異常に長い入力やプロンプト攻撃を防止）
+    if not clean_text:
+        return "テーマを入力してください。"
+    if len(clean_text) > 100:
+        return "テーマは100文字以内で入力してください。"
+
+    # 2. 基本的なNGワードチェック（必要に応じてリストに追加可能）
+    ng_words = ["死ね", "殺す", "バカ", "アホ", "暴力", "違法", "麻薬", "自殺"]
+    for word in ng_words:
+        if word in clean_text:
+            return "不適切な表現が含まれているため、このテーマでは作成できません。"
+
+    # 3. システム指示の上書き（プロンプトインジェクション）対策の簡易チェック
+    if re.search(
+        r"(ignore previous|システムプロンプト|命令を無視)",
+        clean_text,
+        re.IGNORECASE,
+    ):
+        return "システム上許可されていない文字列が含まれています。"
+
+    return None  # 問題なし
 
 
 # ==========================================
@@ -170,6 +199,15 @@ import edge_tts
 # 3. AI・音声処理関数
 # ==========================================
 def build_lesson_prompt(level, scene, topic):
+
+   #=====================================================================
+   # Gemini側のプロンプト指示によるブロック（第2段階）
+   # 【重要セキュリティルール】
+   # もし指定された「テーマ」が、暴力・差別・性的表現・犯罪・誹謗中傷など、
+   # 教育用の英会話教材として不適切な内容である場合は、教材を一切作成せず、
+   # 「[BLOCKED]」という文字だけを出力してください。
+   #=====================================================================
+
     """選択された難易度・場面・テーマから、AIへの指示文（プロンプト）を組み立てる"""
     return f"""
     あなたは優秀な英語講師です。以下の条件に合わせて、
@@ -304,43 +342,56 @@ with tab1:
                 f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
             ):
                 try:
-                    # 3. AI・音声処理関数の呼び出し
-                    prompt = build_lesson_prompt(level, scene, topic)
-                    result_text = generate_lesson_with_retry(prompt)
-                    english_part, notes_part = parse_ai_response(result_text)
+                    #prompt = build_lesson_prompt(level, scene, topic)
+                    # ボタンが押された直後に第1段階チェック
+                    error_msg = validate_topic_input(topic)                    
+                    if error_msg:
+                      st.warning(error_msg)
+                    else:
+                      with st.spinner("教材を作成中です..."):
+                        prompt = build_lesson_prompt(level, scene, topic)
+                        result_text = generate_lesson_with_retry(prompt)
 
-                    lines = english_part.splitlines()
-                    audio_bytes = asyncio.run(
-                        generate_dialogue_audio_bytes(lines, rate_str)
-                    )
+                        # 第2段階：AIが不適切と判断して [BLOCKED] を返した場合
+                        if "[BLOCKED]" in result_text:
+                          st.warning(
+                            "教育教材として適切でないテーマと判断されたため、生成をブロックしました。別のテーマをお試しください。"
+                          )
+                        else:
+                          # 正常時の音声生成・DB保存処理へ進む...
+                          english_part, notes_part = parse_ai_response(
+                            result_text
+                          )
+                          lines = english_part.splitlines()
+                          audio_bytes = asyncio.run(
+                            generate_dialogue_audio_bytes(lines, rate_str)
+                          )
+                          saved_id = save_lesson(
+                            level,
+                            scene,
+                            topic,
+                            english_part,
+                            notes_part,
+                            rate_str,
+                            audio_bytes,
+                          )
+                          st.success(
+                            f"データベースに保存しました！（教材ID: {saved_id}）"
+                          )
+                          st.subheader("英会話スクリプト（音声再生）")
+                          st.write(english_part)
+                          st.audio(audio_bytes, format="audio/mp3")
 
-                    # 2. DB保存関数（親テーブルへのINSERT）の呼び出し
-                    saved_id = save_lesson(
-                        level,
-                        scene,
-                        topic,
-                        english_part,
-                        notes_part,
-                        rate_str,
-                        audio_bytes,
-                    )
-                    st.success(
-                        f"データベースに保存しました！（教材ID: {saved_id}）"
-                    )
-
-                    # 生成結果の表示
-                    st.subheader("英会話スクリプト（音声再生）")
-                    st.write(english_part)
-                    st.audio(audio_bytes, format="audio/mp3")
-
-                    if notes_part:
-                        st.subheader("長文読解・和訳・聞き返し＆発音ポイント")
-                        st.write(notes_part)
+                          if notes_part:
+                            st.subheader(
+                                "長文読解・和訳・聞き返し＆発音ポイント"
+                            )
+                            st.write(notes_part)
 
                 except Exception as e:
                     st.error(f"エラーが発生しました: {e}")
 
-# ==========================================
+ # ==========================================
 # タブ2：動的SQL絞り込み検索＆お気に入りフレーズ帳
 # ==========================================
 with tab2:
@@ -432,25 +483,25 @@ with tab2:
                     # フレーズ新規登録フォーム
                     with st.form(
                         key=f"phrase_form_{detail['id']}", clear_on_submit=True
-                    ):
-                        new_en = st.text_input(
-                            "英語フレーズ",
-                            placeholder="例：Could you say that again more slowly?",
-                        )
-                        new_ja = st.text_input(
-                            "日本語訳・メモ",
-                            placeholder="例：もう少しゆっくりもう一度言っていただけますか？",
-                        )
-                        submitted = st.form_submit_button("フレーズ帳に追加")
-                        if submitted:
-                            if new_en.strip():
-                                add_phrase(
-                                    detail["id"], new_en.strip(), new_ja.strip()
-                                )
-                                st.success("フレーズを追加しました！")
-                                st.rerun()
-                            else:
-                                st.warning("英語フレーズを入力してください。")
+                      ):
+                      new_en = st.text_input(
+                        "英語フレーズ",
+                        placeholder="例：Could you say that again more slowly?",
+                      )
+                      new_ja = st.text_input(
+                        "日本語訳・メモ",
+                        placeholder="例：もう少しゆっくりもう一度言っていただけますか？",
+                      )
+                      submitted = st.form_submit_button("フレーズ帳に追加")
+                      if submitted:
+                        if new_en.strip():
+                          add_phrase(
+                            detail["id"], new_en.strip(), new_ja.strip()
+                          )
+                          st.success("フレーズを追加しました！")
+                          st.rerun()
+                        else:
+                          st.warning("英語フレーズを入力してください。")
 
                     # 登録済みフレーズの一覧表示と削除ボタン
                     phrases = fetch_phrases_by_lesson(detail["id"])
