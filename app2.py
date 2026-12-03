@@ -3,6 +3,49 @@ import os
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
+import json
+from google.genai import types
+
+# ==========================================
+# AI個人情報判定関数
+# ==========================================
+def check_pii_with_ai(input_text):
+    """Gemini AIを使い、入力テキストに個人情報（PII）が含まれているかをJSON形式で厳密に判定する"""
+    prompt = f"""
+    あなたは厳格な個人情報保護（PII検知）の専門審査AIです。
+    以下の【入力テキスト】を検査し、個人情報やプライバシーに関わる情報が含まれているか判定してください。
+
+    【個人情報（PII）とみなす基準（1つでも該当すれば has_pii = true）】
+    1. 個人名・人名（日本の苗字のみ、下の名前のみ、フルネーム、英語のファーストネーム・ラストネーム、ニックネーム、実在・架空の人物名すべて）
+    2. 電話番号、メールアドレス、SNSアカウントID、マイナンバー、クレジットカード番号などの識別番号
+    3. 具体的な住所（都道府県・市区町村と番地・建物名・部屋番号の組み合わせ、郵便番号など個人の居住地や特定の建物を特定できる表記。※「駅で道を聞く」「空港で案内する」などの一般的な公共施設名のみは false とする）
+    4. 生年月日、年齢と所属の組み合わせなど、特定の個人を識別できる情報
+
+    【出力ルール】
+    必ず以下のJSON形式のみで出力してください。
+    {{
+        "has_pii": true または false,
+        "detected_type": "検知した種類（例：人名、電話番号、住所、なし）",
+        "reason": "ユーザーに表示する丁寧なブロック理由（has_piiがfalseの場合は空文字）"
+    }}
+
+    【入力テキスト】
+    {input_text}
+    """
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.0,  # 判定のブレをなくすため温度を0に設定
+        ),
+    )
+
+    # AIが返したJSON文字列をPythonの辞書に変換
+    result = json.loads(response.text)
+    return result
+
 
 # ==========================================
 # 1. 初期設定（.env から APIキーと DB接続URL を読み込む）
@@ -338,61 +381,124 @@ with tab1:
     speed = st.slider("読み上げ速度（%）", -30, 20, -10, step=5)
     rate_str = f"{speed:+d}%"
 
+
     if st.button("AIで教材を作成してDBに保存する", type="primary"):
         try:
-            # 第1段階：Python・Presidioによる事前チェック（空欄・文字数・電話番号・住所・NGワード・個人名）
+            # 第1段階：Pythonによる高速事前チェック（空欄・文字数・明確な電話番号/住所パターン）
             error_msg = validate_topic_input(topic)
-
             if error_msg:
                 st.warning(error_msg)
-            else:
-                # 事前チェックを通過した場合のみ、AI生成と音声合成を実行
-                with st.spinner(
-                    f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
-                ):
-                    prompt = build_lesson_prompt(level, scene, topic)
-                    result_text = generate_lesson_with_retry(prompt)
+                st.stop()
 
-                    # 第2段階：AIが不適切・個人情報ありと判断して [BLOCKED] を返した場合
-                    if "[BLOCKED]" in result_text:
-                        st.warning(
-                            "個人情報または教育教材として適切でないテーマと判断されたため、生成をブロックしました。別のテーマをお試しください。"
-                        )
-                    else:
-                        # 正常時の音声生成・DB保存処理
-                        english_part, notes_part = parse_ai_response(
-                            result_text
-                        )
-                        lines = english_part.splitlines()
-                        audio_bytes = asyncio.run(
-                            generate_dialogue_audio_bytes(lines, rate_str)
-                        )
-                        saved_id = save_lesson(
-                            level,
-                            scene,
-                            topic,
-                            english_part,
-                            notes_part,
-                            rate_str,
-                            audio_bytes,
-                        )
-                        st.success(
-                            f"データベースに保存しました！（教材ID: {saved_id}）"
-                        )
+            # 第2段階：Gemini AIによる文脈ベースの個人情報（PII）判定
+            with st.spinner("AIが個人情報の有無を安全チェック中です..."):
+                pii_result = check_pii_with_ai(topic)
 
-                        st.subheader("英会話スクリプト（音声再生）")
-                        st.write(english_part)
-                        st.audio(audio_bytes, format="audio/mp3")
+            if pii_result.get("has_pii"):
+                detected = pii_result.get("detected_type", "個人情報")
+                reason = pii_result.get(
+                    "reason", "個人情報が含まれているため作成できません。"
+                )
+                st.error(f"【個人情報検知：{detected}】 {reason}")
+                st.stop()
 
-                        if notes_part:
-                            st.subheader(
-                                "長文読解・和訳・聞き返し＆発音ポイント"
-                            )
-                            st.write(notes_part)
+            # 第1・第2段階を両方クリアした場合のみ、教材作成とDB保存を実行
+            with st.spinner(
+                f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
+            ):
+                prompt = build_lesson_prompt(level, scene, topic)
+                result_text = generate_lesson_with_retry(prompt)
+                # 以下、音声生成とDB保存処理へ続く...
 
+                # 正常時の音声生成・DB保存処理
+                english_part, notes_part = parse_ai_response(
+                    result_text
+                )
+                lines = english_part.splitlines()
+                audio_bytes = asyncio.run(
+                    generate_dialogue_audio_bytes(lines, rate_str)
+                )
+                saved_id = save_lesson(
+                    level,
+                    scene,
+                    topic,
+                    english_part,
+                    notes_part,
+                    rate_str,
+                    audio_bytes,
+                )
+                st.success(
+                    f"データベースに保存しました！（教材ID: {saved_id}）"
+                )
+
+                st.subheader("英会話スクリプト（音声再生）")
+                st.write(english_part)
+                st.audio(audio_bytes, format="audio/mp3")
+
+                if notes_part:
+                    st.subheader(
+                        "長文読解・和訳・聞き返し＆発音ポイント"
+                    )
+                    st.write(notes_part)
         except Exception as e:
             st.error(f"エラーが発生しました: {e}")
 
+    # ==============================================================================================================================
+    #if st.button("AIで教材を作成してDBに保存する", type="primary"):
+    #    try:
+    #        # 第1段階：Python・Presidioによる事前チェック（空欄・文字数・電話番号・住所・NGワード・個人名）
+    #        error_msg = validate_topic_input(topic)
+    #
+    #        if error_msg:
+    #            st.warning(error_msg)
+    #        else:
+    #            # 事前チェックを通過した場合のみ、AI生成と音声合成を実行
+    #            with st.spinner(
+    #                f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
+    #            ):
+    #                prompt = build_lesson_prompt(level, scene, topic)
+    #                result_text = generate_lesson_with_retry(prompt)
+    #
+    #               # 第2段階：AIが不適切・個人情報ありと判断して [BLOCKED] を返した場合
+    #                if "[BLOCKED]" in result_text:
+    #                    st.warning(
+    #                        "個人情報または教育教材として適切でないテーマと判断されたため、生成をブロックしました。別のテーマをお試しください。"
+    #                    )
+    #                else:
+    #                    # 正常時の音声生成・DB保存処理
+    #                    english_part, notes_part = parse_ai_response(
+    #                        result_text
+    #                    )
+    #                    lines = english_part.splitlines()
+    #                    audio_bytes = asyncio.run(
+    #                        generate_dialogue_audio_bytes(lines, rate_str)
+    #                    )
+    #                    saved_id = save_lesson(
+    #                        level,
+    #                        scene,
+    #                        topic,
+    #                        english_part,
+    #                        notes_part,
+    #                        rate_str,
+    #                        audio_bytes,
+    #                    )
+    #                    st.success(
+    #                        f"データベースに保存しました！（教材ID: {saved_id}）"
+    #                    )
+    #
+    #                    st.subheader("英会話スクリプト（音声再生）")
+    #                    st.write(english_part)
+    #                    st.audio(audio_bytes, format="audio/mp3")#
+    #
+    #                    if notes_part:
+    #                        st.subheader(
+    #                            "長文読解・和訳・聞き返し＆発音ポイント"
+    #                        )
+    #                        st.write(notes_part)
+    #
+    #    except Exception as e:
+    #        st.error(f"エラーが発生しました: {e}")
+    # ============================================================================================================================== 
 
  # ==========================================
 # タブ2：動的SQL絞り込み検索＆お気に入りフレーズ帳
