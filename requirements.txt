@@ -2,3 +2,4 @@ streamlit
 google-genai
 psycopg2-binary
 python-dotenv
+edge-tts
