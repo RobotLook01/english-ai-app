@@ -244,6 +244,17 @@ def delete_all_lessons():
         conn.commit()
 
 # ==========================================
+# １データのみを削除する関数
+# ==========================================
+def delete_lesson(lesson_id):
+    """【DELETE】指定したIDの教材を1件削除する（紐づくフレーズもCASCADEで自動削除）"""
+    sql = "DELETE FROM english_lessons WHERE id = %s;"
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (lesson_id,))
+        conn.commit()
+
+# ==========================================
 # AI・音声処理関数
 # ==========================================
 def build_lesson_prompt(level, scene, topic):
@@ -528,6 +539,15 @@ with tab2:
                             expanded=True,
                         ):
                             st.write(detail["japanese_notes"])
+
+                    # 教材の詳細を開いた画面の隅に「この教材を削除」ボタンを置く（誤操作防止）
+                    with st.expander("⚠️ この教材を削除する"):
+                        st.caption("この教材と、登録されている関連フレーズがすべて削除されます。")
+                        if st.button("🗑️ この教材を完全に削除", key=f"del_detail_{detail['id']}", type="primary"):
+                            delete_lesson(detail["id"])
+                            st.success("教材を削除しました。")
+                            time.sleep(0.8)
+                            st.rerun()
 
                 with right_col:
                     st.markdown("### 重要・聞き返しフレーズ帳")
