@@ -1,5 +1,8 @@
 import re
 import os
+import asyncio
+import time
+import edge_tts
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
@@ -46,11 +49,11 @@ def check_pii_with_ai(input_text):
     result = json.loads(response.text)
     return result
 
-
 # ==========================================
-# 1. 初期設定（.env から APIキーと DB接続URL を読み込む）
+# 初期設定（.env から APIキーと DB接続URL を読み込む）
 # ==========================================
-load_dotenv(override=True)
+#本番環境（Render）の環境変数を優先するため override=True を外す
+load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
@@ -97,7 +100,7 @@ def validate_topic_input(topic_text):
 
 
 # ==========================================
-# 2. データベース操作関数（INSERT / SELECT / UPDATE / DELETE）
+# データベース操作関数（INSERT / SELECT / UPDATE / DELETE）
 # ==========================================
 def get_db_connection():
     """PostgreSQLへの接続を確立する（Host=形式・postgresql://形式の両方に対応）"""
@@ -117,7 +120,6 @@ def get_db_connection():
             sslmode="require",
         )
     return psycopg2.connect(DATABASE_URL)
-
 
 def save_lesson(
     level, scene, topic, english_script, japanese_notes, speech_rate, audio_bytes
@@ -146,7 +148,6 @@ def save_lesson(
             new_id = cur.fetchone()[0]
         conn.commit()
     return new_id
-
 
 def search_lessons(level_filter, scene_filter, keyword, only_unmastered):
     """【SELECT】一覧用View（v_lesson_summaries）を WHERE 1=1 の動的SQLで絞り込み検索する"""
@@ -178,7 +179,6 @@ def search_lessons(level_filter, scene_filter, keyword, only_unmastered):
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(sql, tuple(params))
             return cur.fetchall()
-
 
 def fetch_lesson_detail(lesson_id):
     """【SELECT】選択された1件の教材詳細と音声バイナリ（BYTEA）を取得する"""
@@ -232,14 +232,19 @@ def delete_phrase(phrase_id):
             cur.execute(sql, (phrase_id,))
         conn.commit()
 
-
-import asyncio
-import time
-import edge_tts
-
+# ==========================================
+# 全データ削除関数
+# ==========================================
+def delete_all_lessons():
+    """【DELETE】全教材および紐づくフレーズをすべて削除し、ID連番をリセットする"""
+    sql = "TRUNCATE TABLE english_lessons RESTART IDENTITY CASCADE;"
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+        conn.commit()
 
 # ==========================================
-# 3. AI・音声処理関数
+# AI・音声処理関数
 # ==========================================
 def build_lesson_prompt(level, scene, topic):
 
@@ -281,7 +286,6 @@ def build_lesson_prompt(level, scene, topic):
     ### 4. 発音・音の繋がり（リエゾン）のポイント
     （今回の英文の中で、単語同士が繋がって音が変わる箇所や、綴りと実際の音のギャップに注意すべき単語を3つ選び、カタカナ発音の目安とコツを解説）
     """
-
 
 def generate_lesson_with_retry(prompt):
     """Gemini APIを呼び出し、混雑（503/429）時は自動リトライ＆別モデルへ切り替える"""
@@ -337,9 +341,8 @@ async def generate_dialogue_audio_bytes(lines, rate):
                 combined_audio.extend(chunk["data"])
     return bytes(combined_audio)
 
-
 # ==========================================
-# 4. 画面レイアウト（Streamlit）
+# 画面レイアウト（Streamlit）
 # ==========================================
 st.set_page_config(page_title="AI英会話教材＆データベース", layout="wide")
 st.title("AI英会話教材ジェネレーター（PostgreSQL連携・検索版）")
@@ -443,64 +446,7 @@ with tab1:
         except Exception as e:
             st.error(f"エラーが発生しました: {e}")
 
-    # ==============================================================================================================================
-    #if st.button("AIで教材を作成してDBに保存する", type="primary"):
-    #    try:
-    #        # 第1段階：Python・Presidioによる事前チェック（空欄・文字数・電話番号・住所・NGワード・個人名）
-    #        error_msg = validate_topic_input(topic)
-    #
-    #        if error_msg:
-    #            st.warning(error_msg)
-    #        else:
-    #            # 事前チェックを通過した場合のみ、AI生成と音声合成を実行
-    #            with st.spinner(
-    #                f"【{level} / {scene}】の教材と男女掛け合い音声を作成中です..."
-    #            ):
-    #                prompt = build_lesson_prompt(level, scene, topic)
-    #                result_text = generate_lesson_with_retry(prompt)
-    #
-    #               # 第2段階：AIが不適切・個人情報ありと判断して [BLOCKED] を返した場合
-    #                if "[BLOCKED]" in result_text:
-    #                    st.warning(
-    #                        "個人情報または教育教材として適切でないテーマと判断されたため、生成をブロックしました。別のテーマをお試しください。"
-    #                    )
-    #                else:
-    #                    # 正常時の音声生成・DB保存処理
-    #                    english_part, notes_part = parse_ai_response(
-    #                        result_text
-    #                    )
-    #                    lines = english_part.splitlines()
-    #                    audio_bytes = asyncio.run(
-    #                        generate_dialogue_audio_bytes(lines, rate_str)
-    #                    )
-    #                    saved_id = save_lesson(
-    #                        level,
-    #                        scene,
-    #                        topic,
-    #                        english_part,
-    #                        notes_part,
-    #                        rate_str,
-    #                        audio_bytes,
-    #                    )
-    #                    st.success(
-    #                        f"データベースに保存しました！（教材ID: {saved_id}）"
-    #                    )
-    #
-    #                    st.subheader("英会話スクリプト（音声再生）")
-    #                    st.write(english_part)
-    #                    st.audio(audio_bytes, format="audio/mp3")#
-    #
-    #                    if notes_part:
-    #                        st.subheader(
-    #                            "長文読解・和訳・聞き返し＆発音ポイント"
-    #                        )
-    #                        st.write(notes_part)
-    #
-    #    except Exception as e:
-    #        st.error(f"エラーが発生しました: {e}")
-    # ============================================================================================================================== 
-
- # ==========================================
+# ==========================================
 # タブ2：動的SQL絞り込み検索＆お気に入りフレーズ帳
 # ==========================================
 with tab2:
@@ -630,6 +576,28 @@ with tab2:
                                     ):
                                         delete_phrase(p["id"])
                                         st.rerun()
-
     except Exception as e:
         st.error(f"検索・データ取得エラー: {e}")
+
+# メンテナンス画面UI
+with st.sidebar:
+    st.divider()
+    with st.expander("🛠️ 管理者メンテナンス"):
+        st.warning("⚠️ 全教材・音声・フレーズ帳が完全に削除されます（元に戻せません）。")
+        
+        admin_pass = st.text_input("管理者パスワード", type="password", key="admin_del_pass")
+        confirm_check = st.checkbox("全データを削除することに同意します", key="admin_del_check")
+        
+        if st.button("🗑️ 全データを完全に削除", type="primary", use_container_width=True, disabled=not confirm_check):
+            expected_pass = os.getenv("ADMIN_PASSWORD")
+            if not expected_pass:
+                st.error("環境変数 ADMIN_PASSWORD が設定されていません。")
+            elif admin_pass and admin_pass == expected_pass:
+                delete_all_lessons()
+                st.success("全データを削除し、IDをリセットしました。")
+                time.sleep(1)
+                st.rerun()
+            else:
+                st.error("管理者パスワードが正しくありません。")
+
+
