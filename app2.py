@@ -1,13 +1,89 @@
-import re
-import os
-import asyncio
+import json
+################################################
 import time
+import asyncio
+import os
 import edge_tts
+import psycopg2
+from psycopg2.extras import RealDictCursor
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
-import json
-from google.genai import types
+from fetch_yuho_samples import fetch_yuho_texts
+
+import re
+from janome.tokenizer import Tokenizer
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+# =======================================================================================#
+#「重たい日本語辞書（Janome）をアプリ全体で最初の一度だけメモリに読み込み、
+# 2回目以降は使い回すことで、表示スピードUPとRenderのサーバーがメモリ不足で落ちるのを防ぐ」役割
+# ----------------------------------------------------------------------------------------
+#  メモリ節約のため、Janomeはアプリ全体で1回だけ初期化してキャッシュする
+# =======================================================================================#
+@st.cache_resource
+def get_janome_tokenizer():
+    return Tokenizer()
+
+# =======================================================================================#
+# 「有価証券報告書に頻繁に出てくるけれど、企業ごとの個性や特徴を表すのには
+#   役立たない一般的な単語（ノイズ）を除外するための『除外リスト（ストップワード）』」の役割
+# =======================================================================================#
+YUHO_STOP_WORDS = {
+    "こと", "もの", "ため", "これ", "それ", "当社", "グループ", "連結", "事業",
+    "年度", "当期", "前期", "提出", "会社", "株式", "記載", "状況", "結果",
+    "および", "等", "的", "化", "性", "内", "外", "上", "下",
+    "リスク", "影響", "可能性", "経営", "業績", "財政", "状態", "認識", "事項",
+}
+
+# =======================================================================================#
+# 「有価証券報告書の長い文章から、分析のノイズになる記号や一般語を取り除き、
+#   企業の特色を表す『意味のある名詞』だけを抜き出してスペース区切りの文字列に
+#   整える（前処理する）」関数
+# =======================================================================================#
+def extract_nouns(text: str) -> str:
+    tokenizer = get_janome_tokenizer()
+    text = re.sub(r"[0-9０-９a-zA-Zａ-ｚＡ-Ｚ!-/:-@\[-`{-~、。・（）「」]", " ", text)
+    words = []
+    for token in tokenizer.tokenize(text):
+        pos = token.part_of_speech.split(",")
+        if pos[0] == "名詞" and pos[1] not in ("非自立", "代名詞", "数"):
+            base = token.base_form if token.base_form != "*" else token.surface
+            if len(base) > 1 and base not in YUHO_STOP_WORDS:
+                words.append(base)
+    return " ".join(words)
+
+# =======================================================================================#
+# 「複数社のテキストを受け取り、各社に特徴的なキーワード（名詞）の重要度（TF-IDFスコア）を計算し、
+# 　画面に表示するためのランキング表（DataFrame）にまとめる」関数
+# =======================================================================================#
+def calculate_tfidf_df(documents: dict[str, str], top_n: int = 10) -> dict[str, pd.DataFrame]:
+    company_names = list(documents.keys())
+    tokenized_docs = [extract_nouns(text) for text in documents.values()]
+    if not any(tokenized_docs):
+        return {}
+
+    vectorizer = TfidfVectorizer()
+    tfidf_matrix = vectorizer.fit_transform(tokenized_docs)
+    feature_names = vectorizer.get_feature_names_out()
+    df_tfidf = pd.DataFrame(
+        tfidf_matrix.toarray(), index=company_names, columns=feature_names
+    )
+
+    results = {}
+    for company in company_names:
+        top_words = df_tfidf.loc[company].sort_values(ascending=False).head(top_n)
+        rows = []
+        for rank, (word, score) in enumerate(top_words.items(), start=1):
+            if score > 0:
+                rows.append({
+                    "順位": f"{rank}位",
+                    "特徴語（名詞）": word,
+                    "TF-IDFスコア": round(float(score), 4),
+                })
+        results[company] = pd.DataFrame(rows)
+    return results
 
 # ==========================================
 # AI個人情報判定関数
@@ -35,7 +111,7 @@ def check_pii_with_ai(input_text):
     【入力テキスト】
     {input_text}
     """
-
+    # モデル名（gemini-3.5-flash-lite）は2026年7月にリリースされた実在する公式モデル
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt,
@@ -66,10 +142,6 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 if not DATABASE_URL:
     st.error(".env ファイルまたは環境変数に DATABASE_URL が設定されていません。")
     st.stop()
-
-import psycopg2
-from psycopg2.extras import RealDictCursor
-
 
 # Python側の事前チェック関数
 def validate_topic_input(topic_text):
@@ -355,8 +427,10 @@ async def generate_dialogue_audio_bytes(lines, rate):
 # ==========================================
 # 画面レイアウト（Streamlit）
 # ==========================================
-st.set_page_config(page_title="AI英会話教材＆データベース", layout="wide")
-st.title("AI英会話教材ジェネレーター（PostgreSQL連携・検索版）")
+#st.set_page_config(page_title="AI英会話教材＆データベース", layout="wide")
+#st.title("AI英会話教材ジェネレーター（PostgreSQL連携・検索版）")
+st.set_page_config(page_title="AI資材＆データベース", layout="wide")
+st.title("AI資材ジェネレーター（PostgreSQL連携版）")
 
 LEVEL_OPTIONS = [
     "英検準2級レベル（基礎・日常）",
@@ -370,9 +444,15 @@ SCENE_OPTIONS = [
     "ニュース・社会トピック",
 ]
 
-tab1, tab2 = st.tabs(
-    ["1. 新規教材を作成・保存", "2. 教材の絞り込み検索＆フレーズ帳"]
-)
+tab1, tab2, tab3 = st.tabs([
+    "1. 英会話新規教材を作成・保存",
+    "2. 英会話保存済み教材一覧（復習・再生）",
+    "3. 有価証券報告書 TF-IDFランキング",
+])
+
+#tab1, tab2 = st.tabs(
+#    ["1. 新規教材を作成・保存", "2. 教材の絞り込み検索＆フレーズ帳"]
+#)
 
 # ==========================================
 # タブ1：新規作成＆DB保存
@@ -620,4 +700,106 @@ with st.sidebar:
             else:
                 st.error("管理者パスワードが正しくありません。")
 
+# ==========================================
+# タブ3：有価証券報告書 TF-IDF 特徴語ランキング
+# ==========================================
+with tab3:
+  st.subheader("有価証券報告書 TF-IDF 特徴語ランキング比較")
+  st.caption(
+      "EDINET APIから実データを自動取得するか、任意のテキストを貼り付けて各社の特徴的なキーワードを比較できます（DB保存なし・メモリ処理）。"
+  )
+
+  # 初回アクセス時のみサンプルデータをセット
+  if "yuho_initialized" not in st.session_state:
+    st.session_state["yuho_initialized"] = True
+    st.session_state["input_c1"] = "A社（自動車メーカーサンプル）"
+    st.session_state["input_t1"] = (
+        "当社グループは自動車の電動化および自動運転技術の研究開発に注力しています。"
+        "ハイブリッド車や電気自動車のグローバル販売台数が堅調に推移し、半導体不足の影響も緩和しました。"
+        "カーボンニュートラル実現に向けた次世代バッテリーの投資を拡大します。"
+    )
+    st.session_state["input_c2"] = "B社（IT・クラウド企業サンプル）"
+    st.session_state["input_t2"] = (
+        "当社はクラウド基盤および生成AIを活用した法人向けソフトウェア開発を展開しています。"
+        "サブスクリプションモデルの継続率が高く、セキュリティ対策やDX支援の需要が拡大しました。"
+        "データセンターの増強とエンジニア採用による開発体制の強化を進めます。"
+    )
+    st.session_state["input_c3"] = "C社（銀行・金融機関サンプル）"
+    st.session_state["input_t3"] = (
+        "当行は法人向け融資および資産運用サービスの提供を通じて地域経済の活性化に貢献しています。"
+        "金利上昇局面における預貸金利ざやの改善と、サステナブルファイナンスの組成額が増加しました。"
+        "強固な自己資本比率を維持しつつ、デジタルバンキングの利便性を向上させます。"
+    )
+
+  # 1. EDINET API 自動取得＆クリア操作バー
+  col_date, col_fetch, col_clear = st.columns(3)
+  with col_date:
+    target_date = st.text_input("EDINET提出日 (YYYY-MM-DD)", "2025-06-27")
+
+  with col_fetch:
+    st.write("")
+    st.write("")
+    if st.button("EDINETから実データを自動取得"):
+      with st.spinner("EDINET APIから有価証券報告書を取得中..."):
+        try:
+          fetched = fetch_yuho_texts(target_date, max_companies=4)
+          if not fetched:
+            st.warning(
+                f"{target_date} の有価証券報告書（CSV）が見つかりませんでした。別の平日をお試しください。"
+            )
+          else:
+            for i in range(1, 4):
+              st.session_state[f"input_c{i}"] = ""
+              st.session_state[f"input_t{i}"] = ""
+            for idx, (c_name, t_body) in enumerate(fetched.items(), start=1):
+              st.session_state[f"input_c{idx}"] = c_name
+              st.session_state[f"input_t{idx}"] = t_body
+            st.rerun()
+        except Exception as e:
+          st.error(f"取得エラー: {e}")
+
+  with col_clear:
+    st.write("")
+    st.write("")
+    if st.button("入力欄をすべてクリア"):
+      for i in range(1, 4):
+        st.session_state[f"input_c{i}"] = ""
+        st.session_state[f"input_t{i}"] = ""
+      st.rerun()
+
+  st.divider()
+
+  # 2. 3社分の入力エリア（valueを指定せずkeyのみでセッション状態と自動連動）
+  cols = st.columns(3)
+  #cols = st.columns(4)
+  current_docs = {}
+  for i in range(1, 4):
+    with cols[i - 1]:
+      c_val = st.text_input(f"企業名 {i}", key=f"input_c{i}")
+      t_val = st.text_area(f"本文テキスト {i}", height=180, key=f"input_t{i}")
+
+      if t_val.strip():
+        label = c_val.strip() or f"企業{i}"
+        if label in current_docs:
+          label = f"{label}_{i}"
+        current_docs[label] = t_val.strip()
+
+  # 3. 解析実行とランキング表の表示
+  if st.button("TF-IDFを計算してランキング表示", type="primary"):
+    if len(current_docs) < 2:
+      st.warning("比較計算を行うため、2社以上のテキストを入力してください。")
+    else:
+      with st.spinner("形態素解析（Janome）とTF-IDFを計算中..."):
+        ranking_dfs = calculate_tfidf_df(current_docs, top_n=10)
+        if not ranking_dfs:
+          st.warning(
+              "有効な名詞が抽出できませんでした。別のテキストでお試しください。"
+          )
+        else:
+          st.markdown("### 解析結果（特徴語 TOP 10）")
+          res_cols = st.columns(len(ranking_dfs))
+          for idx, (comp_name, df_res) in enumerate(ranking_dfs.items()):
+            with res_cols[idx]:
+              st.markdown(f"**{comp_name}**")
+              st.dataframe(df_res, use_container_width=True, hide_index=True)
 
