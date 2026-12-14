@@ -1,4 +1,4 @@
-# AI資材ジェネレーター（AI Material Generator ）
+# AI資材ジェネレーター（ AI Asset Generator ）
 
 生成AI（Gemini API）によるオリジナル英会話教材の作成・音声合成（男女掛け合い）と、PostgreSQLによる教材・重要フレーズの蓄積・検索を一元管理できるWebアプリケーションです。
 
